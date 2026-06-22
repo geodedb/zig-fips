@@ -12,10 +12,10 @@ const policy = @import("policy.zig");
 var g_ctx: ?*c.OSSL_LIB_CTX = null;
 var g_fips: ?*c.OSSL_PROVIDER = null;
 // g_ready is the lock-free readiness flag for the double-checked lock pattern.
-// The release-store happens-after all g_ctx/g_fips/g_ciphers/g_mds/g_hmac writes;
-// any thread that observes g_ready==true via an acquire-load is guaranteed to
-// see those writes. The lock is acquired only until init completes once per
-// process lifetime.
+// The release-store happens-after all g_ctx/g_fips/g_ciphers/g_mds/g_hmac/
+// g_kdf_hkdf/g_kdf_pbkdf2 writes; any thread that observes g_ready==true via
+// an acquire-load is guaranteed to see those writes. The lock is acquired only
+// until init completes once per process lifetime.
 var g_ready = std.atomic.Value(bool).init(false);
 var g_mu: std.atomic.Mutex = .unlocked;
 
@@ -35,6 +35,10 @@ var g_ciphers: [aead_count]?*c.EVP_CIPHER = [_]?*c.EVP_CIPHER{null} ** aead_coun
 var g_mds: [hash_count]?*c.EVP_MD = [_]?*c.EVP_MD{null} ** hash_count;
 /// Cached HMAC EVP_MAC* (fips=yes, process-lifetime).
 var g_hmac: ?*c.EVP_MAC = null;
+/// Cached EVP_KDF* for HKDF (fips=yes, process-lifetime).
+var g_kdf_hkdf: ?*c.EVP_KDF = null;
+/// Cached EVP_KDF* for PBKDF2 (fips=yes, process-lifetime).
+var g_kdf_pbkdf2: ?*c.EVP_KDF = null;
 
 /// Spin-acquire g_mu, parking via Thread.yield while contended.
 fn muLock() void {
@@ -57,7 +61,7 @@ pub fn ensureFips() error{FipsProviderUnavailable}!void {
     if (g_ready.load(.acquire)) return; // fast path: fully initialized, no lock
     muLock();
     defer g_mu.unlock();
-    if (g_fips != null) return; // another thread initialized while we waited
+    if (g_ready.load(.acquire)) return; // in-lock recheck: another thread may have finished
     // libCtx() also takes g_mu — call the unlocked core to avoid deadlock.
     const ctx = ctxLocked();
     // The FIPS provider self-test needs the install config data
@@ -66,19 +70,28 @@ pub fn ensureFips() error{FipsProviderUnavailable}!void {
     // default, so without this the provider fails with
     // "SELF_TEST_post: missing config data". Load OPENSSL_CONF when set,
     // otherwise the libcrypto's compiled-in default config file (NULL).
+    // This call is idempotent and needed for self-test; it runs on every
+    // attempt including retries after partial-init.
     const conf = c.getenv("OPENSSL_CONF"); // null when unset => default config
     if (c.OSSL_LIB_CTX_load_config(ctx, conf) != 1) return error.FipsProviderUnavailable;
-    // base provider supplies non-cryptographic encoders the fips
-    // provider relies on (e.g. key serialization). SEC-1013: check return.
-    if (c.OSSL_PROVIDER_load(ctx, "base") == null) return error.FipsProviderUnavailable;
-    const fips = c.OSSL_PROVIDER_load(ctx, "fips") orelse return error.FipsProviderUnavailable;
-    if (c.EVP_default_properties_enable_fips(ctx, 1) != 1) return error.FipsProviderUnavailable;
-    // Self-test: provider must report available (runs KATs on load).
-    if (c.OSSL_PROVIDER_self_test(fips) != 1) return error.FipsProviderUnavailable;
-    g_fips = fips;
+    // Provider-load guard: skip if g_fips is already set (e.g. retry after
+    // partial-init failure during cache population). OSSL_PROVIDER_load is
+    // NOT idempotent so it must run at most once.
+    if (g_fips == null) {
+        // base provider supplies non-cryptographic encoders the fips
+        // provider relies on (e.g. key serialization). SEC-1013: check return.
+        if (c.OSSL_PROVIDER_load(ctx, "base") == null) return error.FipsProviderUnavailable;
+        const fips = c.OSSL_PROVIDER_load(ctx, "fips") orelse return error.FipsProviderUnavailable;
+        if (c.EVP_default_properties_enable_fips(ctx, 1) != 1) return error.FipsProviderUnavailable;
+        // Self-test: provider must report available (runs KATs on load).
+        if (c.OSSL_PROVIDER_self_test(fips) != 1) return error.FipsProviderUnavailable;
+        g_fips = fips;
+    }
     // Populate the caches under the already-held init lock, BEFORE the
     // release-store.  Every future acquire-load of g_ready happens-after
-    // this, so cache reads need no lock.
+    // this, so cache reads need no lock.  Cache population runs on every
+    // attempt (including retries) so a partial-init that failed mid-cache
+    // will re-populate fully before publishing g_ready=true.
     inline for (@typeInfo(policy.Aead).@"enum".fields, 0..) |_, i| {
         const alg: policy.Aead = @enumFromInt(i);
         g_ciphers[i] = c.EVP_CIPHER_fetch(ctx, policy.aeadName(alg), "fips=yes") orelse
@@ -90,6 +103,8 @@ pub fn ensureFips() error{FipsProviderUnavailable}!void {
             return error.FipsProviderUnavailable;
     }
     g_hmac = c.EVP_MAC_fetch(ctx, "HMAC", "fips=yes") orelse return error.FipsProviderUnavailable;
+    g_kdf_hkdf = c.EVP_KDF_fetch(ctx, "HKDF", "fips=yes") orelse return error.FipsProviderUnavailable;
+    g_kdf_pbkdf2 = c.EVP_KDF_fetch(ctx, "PBKDF2", "fips=yes") orelse return error.FipsProviderUnavailable;
     g_ready.store(true, .release); // publish: ctx + fips + caches fully initialized
 }
 
@@ -119,6 +134,16 @@ pub fn mdFor(alg: policy.Hash) ?*c.EVP_MD {
 /// Return the cached fips=yes HMAC EVP_MAC.
 pub fn hmacMac() ?*c.EVP_MAC {
     return g_hmac;
+}
+
+/// Return the cached fips=yes EVP_KDF for HKDF.
+pub fn kdfHkdf() ?*c.EVP_KDF {
+    return g_kdf_hkdf;
+}
+
+/// Return the cached fips=yes EVP_KDF for PBKDF2.
+pub fn kdfPbkdf2() ?*c.EVP_KDF {
+    return g_kdf_pbkdf2;
 }
 
 /// Hard-fail startup assertion. Panics if the validated FIPS provider
@@ -159,4 +184,16 @@ test "concurrent first-use init is race-free and converges to one context" {
     // After the storm there must be exactly one lib context + one provider.
     try ensureFips();
     try std.testing.expect(g_ctx != null and g_fips != null);
+}
+
+test "ensureFips is all-or-nothing: retry after partial-init re-publishes" {
+    // Simulate a partial-init state: provider loaded, caches populated,
+    // but g_ready not yet visible (e.g. another goroutine failed mid-init).
+    try ensureFips();
+    // Force g_ready back to false to simulate a partial-init retry scenario.
+    g_ready.store(false, .monotonic);
+    // A retry must re-publish rather than early-returning due to g_fips != null.
+    try ensureFips();
+    try std.testing.expect(g_ready.load(.monotonic) == true);
+    try std.testing.expect(cipherFor(.aes_256_gcm) != null);
 }

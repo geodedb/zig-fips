@@ -273,7 +273,7 @@ zig-test-windows-stress-0.16.0:
   # overflow autoscaler); the image pins the OS/ABI. The amd64+docker pool
   # (Lab Servers, company k8s) is often saturated by other projects, which
   # left fips-deps pending for 45+ minutes.
-  tags: ["company", "linux", "x86"]
+  tags: ["company", "linux", amd64]
   interruptible: true
   before_script:
     - apt-get update -qq
